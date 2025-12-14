@@ -1,0 +1,381 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AI 夢境解釋器</title>
+    <!-- 載入 Tailwind CSS 框架 -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        /* 1. 全域設定與字體 */
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #0d0c1d; /* 深邃的星空藍黑 */
+            min-height: 100vh; /* 確保至少有整個視窗的高度 */
+            overflow-x: hidden; /* 僅允許垂直滾動，隱藏水平溢出 */
+            overflow-y: auto;   /* 允許垂直滾動 (已修正) */
+        }
+        
+        /* 2. 迷幻背景動畫 */
+        @keyframes gradient-flow {
+            0% { background-position: 0% 50%; }
+            50% { background-position: 100% 50%; }
+            100% { background-position: 0% 50%; }
+        }
+
+        @keyframes color-shift {
+            0% { transform: translate(0, 0) scale(1); }
+            33% { transform: translate(-5vw, 10vh) scale(1.1); }
+            66% { transform: translate(5vw, -10vh) scale(0.9); }
+            100% { transform: translate(0, 0) scale(1); }
+        }
+
+        .psychedelic-bg {
+            position: fixed;
+            top: -50%;
+            left: -50%;
+            width: 200%;
+            height: 200%;
+            background: linear-gradient(135deg, 
+                #4f0088 0%,    /* 深紫 */
+                #7a00ff 25%,   /* 迷幻紫 */
+                #00d4ff 50%,   /* 夢幻青 */
+                #ff00aa 75%,   /* 魔力粉 */
+                #4f0088 100%
+            );
+            background-size: 400% 400%;
+            animation: gradient-flow 15s ease infinite, color-shift 25s ease-in-out infinite alternate;
+            opacity: 0.6;
+            filter: blur(100px); /* 模糊效果強化夢境感 */
+            z-index: -1;
+        }
+
+        /* 3. 磨砂玻璃效果 (Glassmorphism) */
+        .glass-panel {
+            background: rgba(40, 40, 80, 0.2);
+            backdrop-filter: blur(10px);
+            border: 1px solid rgba(255, 255, 255, 0.1);
+        }
+        
+        /* 4. 文本區塊美化 */
+        .response-text pre {
+            white-space: pre-wrap;
+            background-color: rgba(0, 0, 0, 0.3);
+            padding: 1rem;
+            border-radius: 0.5rem;
+            margin-top: 1rem;
+            border-left: 3px solid #ff00aa; /* 夢境強調色 */
+        }
+    </style>
+    <script type="module">
+        // --- FIREBASE 導入與配置 ---
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, setPersistence, browserSessionPersistence } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, collection, addDoc, query, orderBy, limit, onSnapshot, serverTimestamp, setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        
+        // 設定 Firestore 偵錯等級，幫助您在控制台查看錯誤
+        setLogLevel('debug');
+
+        // --- 全域變數 ---
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const apiKey = ""; // Gemini API Key (留空，環境會自動提供)
+
+        let db, auth, userId, isAuthReady = false;
+
+        // --- Firebase 初始化與認證 ---
+        async function initializeFirebase() {
+            try {
+                const app = initializeApp(firebaseConfig);
+                db = getFirestore(app);
+                auth = getAuth(app);
+                
+                // 設置會話持久性
+                await setPersistence(auth, browserSessionPersistence);
+                
+                // 嘗試使用 Custom Token 登入，如果失敗則匿名登入
+                if (typeof __initial_auth_token !== 'undefined') {
+                    try {
+                        await signInWithCustomToken(auth, __initial_auth_token);
+                    } catch (e) {
+                        console.warn("Custom token sign-in failed, falling back to anonymous sign-in.", e);
+                        await signInAnonymously(auth);
+                    }
+                } else {
+                    await signInAnonymously(auth);
+                }
+                
+                // 監聽認證狀態變化
+                const unsubscribe = auth.onAuthStateChanged(user => {
+                    if (user) {
+                        userId = user.uid;
+                        console.log("Auth success. User ID:", userId);
+                    } else {
+                        // 如果登出，使用匿名 ID 作為備用
+                        userId = auth.currentUser?.uid || crypto.randomUUID(); 
+                        console.log("Auth state changed, using ID:", userId);
+                    }
+                    
+                    // 確保只在認證完成後設定監聽器
+                    if (!isAuthReady) {
+                        isAuthReady = true;
+                        document.getElementById('user-id-display').textContent = `使用者 ID: ${userId}`;
+                        setupFirestoreListener();
+                    }
+                    
+                    // 保持監聽狀態，除非明確需要取消
+                });
+
+            } catch (error) {
+                console.error("初始化 Firebase 或認證錯誤，應用程式可能無法儲存數據:", error);
+                // 即使初始化失敗，也將 isAuthReady 設為 true，允許非 Firebase 功能運行
+                isAuthReady = true;
+            }
+        }
+
+        // --- 夢境解釋邏輯 (Gemini API Call) ---
+        async function fetchDreamInterpretation(dreamText) {
+            const systemPrompt = `您是一位富有哲學性、創意和詩意的夢境分析師。您的任務是根據使用者提供的夢境描述，以超現實的文學語氣進行解釋。
+                請不要使用傳統的心理學術語，而是使用隱喻、意象和故事般的語言來闡述夢境可能揭示的潛在「氛圍」或「真相」。請以 Markdown 格式輸出，並包含一個粗體的標題。`;
+            
+            const userQuery = `請以超現實的語氣解釋這個夢境：${dreamText}`;
+
+            const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`;
+            const payload = {
+                contents: [{ parts: [{ text: userQuery }] }],
+                systemInstruction: { parts: [{ text: systemPrompt }] },
+            };
+
+            for (let i = 0; i < 3; i++) { // 帶有指數退避的重試機制
+                try {
+                    const response = await fetch(apiUrl, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(payload)
+                    });
+
+                    if (!response.ok) {
+                        if (response.status === 429 && i < 2) {
+                            const delay = Math.pow(2, i) * 1000;
+                            console.warn(`API Rate Limit hit, retrying in ${delay / 1000}s...`);
+                            await new Promise(resolve => setTimeout(resolve, delay));
+                            continue;
+                        }
+                        // 嘗試解析錯誤訊息
+                        const errorData = await response.json();
+                        throw new Error(`Gemini API 呼叫失敗，狀態碼: ${response.status}。詳情: ${JSON.stringify(errorData)}`);
+                    }
+
+                    const result = await response.json();
+                    const text = result.candidates?.[0]?.content?.parts?.[0]?.text || '錯誤：無法從夢境之海中提取解釋。';
+                    return text;
+                } catch (error) {
+                    console.error("Gemini API 呼叫失敗:", error);
+                    if (i === 2) throw error;
+                }
+            }
+            return 'API 請求在多次重試後失敗。';
+        }
+        
+        // --- Firestore 資料處理 ---
+        function getDreamCollectionRef() {
+            // 每個使用者都有自己的夢境記錄 (私人數據)
+            if (!userId || !db) {
+                console.error("Attempted to access Firestore before userId is defined or DB is initialized.");
+                return null;
+            }
+            return collection(db, `artifacts/${appId}/users/${userId}/dreams`);
+        }
+
+        function setupFirestoreListener() {
+            if (!isAuthReady || !userId || !db) {
+                console.warn("Firestore listener skipped: Auth not ready or DB not initialized.");
+                return;
+            }
+            
+            const dreamsQuery = query(getDreamCollectionRef(), orderBy('timestamp', 'desc'), limit(5));
+            
+            onSnapshot(dreamsQuery, (snapshot) => {
+                const historyList = document.getElementById('history-list');
+                historyList.innerHTML = '';
+                
+                if (snapshot.empty) {
+                    historyList.innerHTML = '<li class="text-gray-500">尚無夢境記錄。</li>';
+                    return;
+                }
+
+                snapshot.forEach(doc => {
+                    const dream = doc.data();
+                    const timestamp = dream.timestamp?.seconds ? new Date(dream.timestamp.seconds * 1000).toLocaleTimeString() : 'N/A';
+                    const item = document.createElement('li');
+                    item.className = 'p-3 mb-2 rounded-lg bg-gray-700 bg-opacity-50 hover:bg-opacity-70 transition duration-150 cursor-pointer';
+                    item.innerHTML = `<p class="font-bold text-pink-300">夢境 (${timestamp})</p><p class="text-sm truncate">${dream.dreamText}</p>`;
+                    // 點擊歷史記錄時顯示完整的解釋
+                    item.onclick = () => showFullInterpretation(dream);
+                    historyList.appendChild(item);
+                });
+            }, (error) => {
+                console.error("Firestore 監聽錯誤:", error);
+                document.getElementById('history-list').innerHTML = '<li class="text-red-400">載入歷史記錄失敗。</li>';
+            });
+        }
+
+        function showFullInterpretation(dream) {
+            const outputArea = document.getElementById('interpretation-output');
+            outputArea.innerHTML = `
+                <h2 class="text-3xl font-extrabold text-pink-400 mb-4">你的夢境解釋</h2>
+                <div class="mb-4">
+                    <p class="text-gray-400 italic">你所描述的夢境：</p>
+                    <p class="p-3 bg-gray-700 rounded-lg whitespace-pre-wrap">${dream.dreamText}</p>
+                </div>
+                <div class="response-text text-lg text-gray-200">${markdownToHtml(dream.interpretation)}</div>
+            `;
+        }
+        
+        // 簡單的 Markdown 轉換，以支援粗體和換行
+        function markdownToHtml(md) {
+            let html = md.replace(/\n/g, '<br>');
+            html = html.replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>');
+            return html;
+        }
+
+        // --- 主要提交函數 ---
+        async function handleSubmit() {
+            const dreamInput = document.getElementById('dream-input');
+            const dreamText = dreamInput.value.trim();
+            const outputArea = document.getElementById('interpretation-output');
+            const submitButton = document.getElementById('submit-button');
+            const loading = document.getElementById('loading');
+
+            if (!isAuthReady) {
+                // 如果認證未完成，顯示錯誤
+                document.getElementById('modal-message').textContent = '應用程式尚未完全載入。請稍候幾秒再試。';
+                document.getElementById('custom-modal').classList.remove('hidden');
+                return;
+            }
+
+            if (!dreamText) {
+                document.getElementById('modal-message').textContent = '請先描述您的夢境，才能開始解釋。';
+                document.getElementById('custom-modal').classList.remove('hidden');
+                return;
+            }
+
+            submitButton.disabled = true;
+            loading.classList.remove('hidden');
+            outputArea.innerHTML = `<p class="text-lg text-pink-300">AI 正在穿越夢境的迷宮...</p>`;
+            
+            try {
+                const interpretation = await fetchDreamInterpretation(dreamText);
+                
+                // 1. 顯示新的解釋
+                const formattedHtml = markdownToHtml(interpretation);
+                outputArea.innerHTML = `
+                    <h2 class="text-3xl font-extrabold text-pink-400 mb-4">你的夢境解釋</h2>
+                    <div class="mb-4">
+                        <p class="text-gray-400 italic">你所描述的夢境：</p>
+                        <p class="p-3 bg-gray-700 rounded-lg whitespace-pre-wrap">${dreamText}</p>
+                    </div>
+                    <div class="response-text text-lg text-gray-200">${formattedHtml}</div>
+                `;
+                
+                // 2. 儲存到 Firestore
+                if (db && userId) {
+                    const collectionRef = getDreamCollectionRef();
+                    if (collectionRef) {
+                        await addDoc(collectionRef, {
+                            userId: userId,
+                            dreamText: dreamText,
+                            interpretation: interpretation,
+                            timestamp: serverTimestamp()
+                        });
+                    }
+                }
+                
+                dreamInput.value = ''; // 清空輸入
+            } catch (error) {
+                // 顯示更清晰的錯誤訊息
+                outputArea.innerHTML = `<p class="text-red-400 p-4">**夢境解釋失敗。**<br>請檢查控制台 (Console) 以獲得詳細錯誤，可能的原因是：Gemini API 呼叫失敗或網路問題。<br>錯誤訊息：${error.message}</p>`;
+            } finally {
+                submitButton.disabled = false;
+                loading.classList.add('hidden');
+            }
+        }
+        
+        // 模態框關閉函數
+        function closeModal() {
+            document.getElementById('custom-modal').classList.add('hidden');
+        }
+
+        // 初始化所有內容
+        window.onload = initializeFirebase;
+        document.getElementById('submit-button').addEventListener('click', handleSubmit);
+        document.getElementById('close-modal-button').addEventListener('click', closeModal);
+    </script>
+</head>
+<body class="min-h-screen text-gray-100 p-4 sm:p-8">
+    <!-- 迷幻背景動畫元素 -->
+    <div class="psychedelic-bg"></div>
+
+    <div class="max-w-7xl mx-auto relative z-10">
+        <h1 class="text-5xl font-extrabold text-white mb-2 text-shadow-lg">AI 夢境解釋器</h1>
+        <p class="text-pink-300 mb-6 italic">當理性沉睡時，讓 AI 成為夢境的詩人。</p>
+        
+        <div id="user-id-display" class="text-xs text-gray-400 mb-4">使用者 ID: 載入中...</div>
+
+        <div class="grid grid-cols-1 lg:grid-cols-3 gap-8">
+            <!-- 左側: 輸入與歷史記錄 -->
+            <div class="lg:col-span-1 space-y-6">
+                <div class="glass-panel p-6 rounded-xl shadow-2xl">
+                    <h2 class="text-2xl font-semibold text-white mb-4">輸入你的夢境...</h2>
+                    <textarea id="dream-input" rows="8" placeholder="描述你夢中見到的景象、感受和不可思議的細節..."
+                              class="w-full p-3 bg-transparent border border-pink-500 rounded-lg focus:ring-2 focus:ring-pink-400 placeholder-gray-400 text-white shadow-inner"></textarea>
+                    
+                    <button id="submit-button"
+                            class="w-full bg-pink-600 hover:bg-pink-500 text-white font-bold py-3 px-4 rounded-lg transition duration-200 shadow-xl mt-4 transform hover:scale-[1.01] flex items-center justify-center">
+                        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor" class="w-5 h-5 mr-2">
+                            <path stroke-linecap="round" stroke-linejoin="round" d="M12 18L7.5 7.5L3 18m18 0l-4.5-10.5L12 18z" />
+                        </svg>
+                        解讀夢境
+                    </button>
+                    <div id="loading" class="hidden text-center text-pink-400 pt-2 text-sm">
+                        <svg class="animate-spin h-5 w-5 mr-3 inline text-pink-400" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+                            <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                            <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                        </svg>
+                        數據流向夢之深處...
+                    </div>
+                </div>
+
+                <!-- 歷史記錄 -->
+                <div class="glass-panel p-6 rounded-xl shadow-2xl">
+                    <h2 class="text-xl font-semibold text-white mb-4 border-b border-gray-600 pb-2">過往夢境軌跡 (最近 5 筆)</h2>
+                    <ul id="history-list" class="space-y-2 text-gray-300">
+                        <!-- 歷史記錄將在這裡透過 Firestore 監聽器載入 -->
+                        <li class="text-gray-500">載入中...</li>
+                    </ul>
+                </div>
+            </div>
+            
+            <!-- 右側: 解釋結果 -->
+            <div class="lg:col-span-2 space-y-6">
+                <div id="interpretation-output" class="glass-panel p-8 rounded-xl shadow-2xl min-h-[400px]">
+                    <h2 class="text-3xl font-extrabold text-pink-400 mb-4">夢境等待被召喚</h2>
+                    <p class="text-lg text-gray-300">請在左側描述您的夢境，AI 將以詩意的語言為您解釋它所揭示的潛在世界。</p>
+                    <p class="text-sm text-gray-500 mt-4">（點擊左側歷史紀錄可重新顯示舊的解釋。）</p>
+                </div>
+            </div>
+        </div>
+    </div>
+    
+    <!-- 輕量級客製化模態框 (Custom Modal for messages) -->
+    <div id="custom-modal" class="hidden fixed inset-0 bg-gray-900 bg-opacity-75 flex items-center justify-center z-50">
+        <div class="bg-gray-800 p-6 rounded-lg shadow-2xl max-w-sm w-full transform transition duration-300 scale-100">
+            <h3 class="text-xl font-bold text-red-400 mb-4">注意</h3>
+            <p id="modal-message" class="text-gray-300 mb-6"></p>
+            <button id="close-modal-button" class="w-full bg-red-600 hover:bg-red-500 text-white font-bold py-2 rounded-lg">
+                確認
+            </button>
+        </div>
+    </div>
+</body>
+</html>
